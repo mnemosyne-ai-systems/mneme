@@ -99,6 +99,10 @@ type RedisConfig struct {
 type CacheConfig struct {
 	SessionTTL time.Duration `mapstructure:"session_ttl"`
 	ProfileTTL time.Duration `mapstructure:"profile_ttl"`
+	// RecentHistoryTTL 最近历史消息热缓存 TTL（0 = 默认 1h）。
+	RecentHistoryTTL time.Duration `mapstructure:"recent_history_ttl"`
+	// RecentHistoryMax 单个会话保留的最近历史消息条数（0 = 默认 200）。
+	RecentHistoryMax int `mapstructure:"recent_history_max"`
 	// UseZSetIndex 是否启用 ZSET 索引替代 SCAN（实验性，默认关闭）。
 	UseZSetIndex bool `mapstructure:"use_zset_index"`
 }
@@ -163,12 +167,13 @@ type MemoryConfig struct {
 
 // FileWatcherConfig 文件监听适配器配置。
 type FileWatcherConfig struct {
-	Enabled    bool          `mapstructure:"enabled"`
-	Dirs       []string      `mapstructure:"dirs"`
-	Extensions []string      `mapstructure:"extensions"`
-	Debounce   time.Duration `mapstructure:"debounce"`
-	StateFile  string        `mapstructure:"state_file"`
-	TenantID   string        `mapstructure:"tenant_id"`
+	Enabled     bool          `mapstructure:"enabled"`
+	Dirs        []string      `mapstructure:"dirs"`
+	Extensions  []string      `mapstructure:"extensions"`
+	Debounce    time.Duration `mapstructure:"debounce"`
+	StateFile   string        `mapstructure:"state_file"`
+	TenantID    string        `mapstructure:"tenant_id"`
+	Incremental bool          `mapstructure:"incremental"`
 }
 
 // AdapterConfig 独立文件采集器 file-adapter 的投递配置。
@@ -354,6 +359,8 @@ func setDefaults(v *viper.Viper) {
 
 	v.SetDefault("cache.session_ttl", 720*time.Hour)
 	v.SetDefault("cache.profile_ttl", 720*time.Hour)
+	v.SetDefault("cache.recent_history_ttl", time.Hour)
+	v.SetDefault("cache.recent_history_max", 200)
 	v.SetDefault("cache.use_zset_index", true)
 
 	v.SetDefault("consumer.history_enabled", true)
@@ -387,6 +394,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("filewatcher.debounce", 2*time.Second)
 	v.SetDefault("filewatcher.state_file", "./data/.filewatcher_state.json")
 	v.SetDefault("filewatcher.tenant_id", "default")
+	v.SetDefault("filewatcher.incremental", true)
 
 	v.SetDefault("adapter.mode", "http")
 	v.SetDefault("adapter.http.endpoint", "http://localhost:8080/api/v1/history/batch")

@@ -19,16 +19,20 @@ const maxBodyBytes = 4 << 20
 // maxBatchMessages 限制批量请求的消息数。
 const maxBatchMessages = 1000
 
+// recentHistoryWriteTimeout 限制写热缓存的最长耗时，避免 Redis 抖动拖慢 202 响应。
+const recentHistoryWriteTimeout = time.Second
+
 // HistoryHandler 管道一 HTTP 接入。
 type HistoryHandler struct {
 	ingest   *service.IngestService
 	profiles service.ProfileStore
 	sessions service.SessionSummaryStore
+	recent   service.RecentHistoryStore
 }
 
-// NewHistoryHandler 创建 handler。profiles/sessions 可为 nil（跳过即时记录）。
-func NewHistoryHandler(ingest *service.IngestService, profiles service.ProfileStore, sessions service.SessionSummaryStore) *HistoryHandler {
-	return &HistoryHandler{ingest: ingest, profiles: profiles, sessions: sessions}
+// NewHistoryHandler 创建 handler。profiles/sessions/recent 可为 nil（跳过对应写入）。
+func NewHistoryHandler(ingest *service.IngestService, profiles service.ProfileStore, sessions service.SessionSummaryStore, recent service.RecentHistoryStore) *HistoryHandler {
+	return &HistoryHandler{ingest: ingest, profiles: profiles, sessions: sessions, recent: recent}
 }
 
 // historyRequest 是 POST /api/v1/history 的请求体。
@@ -100,6 +104,7 @@ func (h *HistoryHandler) Create(w http.ResponseWriter, r *http.Request) {
 	}
 	h.recordSessionInfo(r.Context(), tenant, msg)
 	h.recordUserInfo(r.Context(), tenant, msg.UserID)
+	h.recordRecentHistory(r.Context(), []*models.HistoryMessage{msg})
 
 	writeAccepted(w, map[string]string{"message_id": msg.MessageID})
 }
@@ -149,6 +154,7 @@ func (h *HistoryHandler) CreateBatch(w http.ResponseWriter, r *http.Request) {
 		h.recordSessionInfo(r.Context(), m.TenantID, m)
 		h.recordUserInfo(r.Context(), m.TenantID, m.UserID)
 	}
+	h.recordRecentHistory(r.Context(), msgs)
 
 	writeAccepted(w, map[string]int{"accepted": len(msgs)})
 }
@@ -186,4 +192,17 @@ func (h *HistoryHandler) recordUserInfo(ctx context.Context, tenant, userID stri
 		return
 	}
 	_ = h.profiles.SaveUserInfo(ctx, tenant, userID)
+}
+
+// recordRecentHistory 把消息同步写入 Redis 热缓存，保证 202 返回后立即可查。
+// 写入失败只记录日志，不阻断接入；查询侧会回退到 ClickHouse。
+func (h *HistoryHandler) recordRecentHistory(ctx context.Context, msgs []*models.HistoryMessage) {
+	if h.recent == nil || len(msgs) == 0 {
+		return
+	}
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recentHistoryWriteTimeout)
+	defer cancel()
+	if err := h.recent.Append(writeCtx, msgs); err != nil {
+		logger.FromContext(ctx).WithError(err).Warn("write recent history cache failed")
+	}
 }

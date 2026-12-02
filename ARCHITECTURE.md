@@ -66,6 +66,10 @@ Module path: `github.com/mnemosyne-ai-systems/mneme` (Go 1.25, single repository
 - All writes are decoupled through Pulsar; consumers persist asynchronously.
 - Redis serves low-latency reads, ClickHouse serves analytics and long retention.
 - Reads hit Redis first and fall through to ClickHouse on a miss, repopulating Redis.
+- `POST /api/v1/history*` also writes a capped recent-history cache
+  (`recent_history_max`, default 200) after publishing, so the admin history endpoint can show
+  messages immediately without waiting for the consumer/ClickHouse flush. Older history still comes
+  from ClickHouse; the two sources are merged by `message_id`.
 - The two extraction pipelines (user profile, session summary) share the same `LLMExtractor`.
   Enabling `memory.llm.enabled` therefore upgrades **both** to LLM extraction at once; when it is
   disabled everything falls back to rules, i.e. **zero additional LLM cost**.
@@ -87,6 +91,7 @@ Module path: `github.com/mnemosyne-ai-systems/mneme` (Go 1.25, single repository
 | LLMExtractor | `internal/service/extractor.go` | Implements both `MemoryExtractor` and `SessionSummarizer` |
 | ProfileStore | `internal/service/memory_store.go` | Redis Hash + ClickHouse, version via `Incr` |
 | SessionSummaryStore | `internal/service/session_store.go` | Redis Hash + ClickHouse, version via `Incr`, ZSET or `SCAN` listing |
+| RecentHistoryStore | `internal/service/recent_history_store.go` | Capped Redis recent-message cache for read-after-write history queries |
 | AuditStore | `internal/service/audit.go` | Audit log writes; ClickHouse is the source of truth |
 | BatchInserter | `pkg/storage/clickhouse/inserter.go` | Batched inserts + timed flush + exponential-backoff retry + adaptive batch sizing |
 | QualityChecker | `internal/archiver/quality_check.go` | Data quality checks (profile completeness, summary coverage, message integrity, ZSET consistency, partition health) |
@@ -151,8 +156,11 @@ Module path: `github.com/mnemosyne-ai-systems/mneme` (Go 1.25, single repository
 | `evolution.user_summary_enabled` | `true` | Fold results into the cross-session `evolving_summary` |
 | `memory.llm.enabled` | `false` | Route profiles and summaries through an LLM |
 | `adapter.mode` | `http` | file-adapter delivery: `http` (default) or `pulsar` |
+| `filewatcher.incremental` | `true` | Append-only JSONL incremental reads; `false` = always full parse |
 | `cache.session_ttl` | `720h` | Session cache TTL (`0` = never expire; 720h recommended) |
 | `cache.profile_ttl` | `720h` | Profile cache TTL (`0` = never expire; 720h recommended) |
+| `cache.recent_history_ttl` | `1h` | Read-after-write history cache TTL |
+| `cache.recent_history_max` | `200` | Messages kept per session for immediate history reads |
 | `cache.use_zset_index` | `true` | Use ZSET indexes instead of `SCAN` |
 
 ---
@@ -247,8 +255,10 @@ DeleteSessionsByUser/PurgeSessionsByUser`, and `AuditStore.Append/List`.
 
 **Immediate records**: when a message arrives (`HistoryHandler`), `SaveUserInfo` and
 `SaveSessionInfo` immediately write a minimal record to Redis so the console can list users and
-sessions without waiting for the LLM extraction/summary windows. Later extraction runs overwrite
-those minimal records with the full profile/summary.
+sessions without waiting for the LLM extraction/summary windows. The same request also appends the
+messages to the recent-history cache, so `GET /admin/api/sessions/{id}/history` can return them
+before the consumer flushes them to ClickHouse. Later extraction runs overwrite the minimal
+profile/session records with the full profile/summary.
 
 Soft deletion is implemented with an `_deleted` marker in the hot Hash and is skipped on read;
 ClickHouse keeps the original snapshot (handled by TTL / archival policy).
@@ -306,6 +316,8 @@ recommended because it replaces `SCAN`-based listing with `ZREVRANGEBYSCORE` cur
 | `mnemosyne:mneme:memver:{tenant}:{entity_type}:{entity_id}` | String | Profile version |
 | `mnemosyne:mneme:session:{tenant}:{session_id}` | Hash | Session summary |
 | `mnemosyne:mneme:sessver:{tenant}:{session_id}` | String | Summary version |
+| `mnemosyne:mneme:history:recent:{tenant}:{session_id}` | List | Recent messages for read-after-write history |
+| `mnemosyne:mneme:history:recent:ids:{tenant}:{session_id}` | ZSET | Recent message IDs (dedup + cap) |
 | `mnemosyne:mneme:users:{tenant}` | ZSET | User time index |
 | `mnemosyne:mneme:sessions:{tenant}` | ZSET | Session time index |
 | `mnemosyne:mneme:sessions:{tenant}:user:{user_id}` | ZSET | Per-user session index |
@@ -338,3 +350,27 @@ IDs are stable across re-scans (framework UUIDs when present, otherwise a conten
 `metadata.framework` records the source. Unknown JSON shapes fall back to the generic parser;
 framework parse failures are reported instead of silently dropping data. `.json` exports are read
 into memory, so very large exports should be split before ingestion.
+
+### Incremental JSONL reads
+
+Append-only JSONL files (generic JSONL plus the Claude Code, Qwen Code, Kimi CLI, and Codex CLI
+adapters) are read from a persisted cursor instead of being re-parsed from byte zero:
+
+- The v2 state mark stores the snapshot size, mtime (including nanoseconds), byte offset, line count,
+  head (64 KiB) and tail (4 KiB) fingerprints, and a hash of a consumed but unterminated tail line.
+  Codex additionally stores a `resume` payload with session/cwd/model and up to 256 recent content
+  hashes for cross-batch `response_item` / `event_msg` deduplication.
+- `State.Plan` skips unchanged files. It falls back to a full parse on first run, legacy state,
+  truncation, same-size rewrites, or fingerprint mismatch. Incremental mode is used only when the
+  file grew and the bytes before the cursor still match.
+- `scanFileLines` reads only up to the stat snapshot taken when the file is opened. A final line
+  without `\n` is consumed only when it parses successfully; otherwise it stays pending. If a writer
+  continues that line instead of appending a newline, parsing returns `ErrFullParseRequired` and the
+  registry re-runs a full parse.
+- Messages are published before the cursor is committed. A failed batch leaves the mark untouched and
+  is retried on the next event, preserving at-least-once delivery.
+- `.json`, `.md`, and `.txt` files remain full-parse formats. `filewatcher.incremental: false`
+  disables the optimization globally.
+
+Fallback IDs are derived from line number + content, so they stay stable for appends but may change
+after a truncation or rewrite; native framework UUIDs are unaffected.

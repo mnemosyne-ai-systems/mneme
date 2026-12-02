@@ -182,3 +182,13 @@ func validateFrameworkMessages(path string, msgs []*models.HistoryMessage) ([]*m
 	}
 	return msgs, nil
 }
+
+// validateFrameworkLine 在增量回调内逐行补齐默认值并校验，
+// 与 validateFrameworkMessages 等价但带行号，且错误不会让游标越过该行。
+func validateFrameworkLine(path string, lineNo int64, msg *models.HistoryMessage) error {
+	msg.Normalize()
+	if err := msg.Validate(); err != nil {
+		return fmt.Errorf("filewatcher: %s line %d: %w", path, lineNo, err)
+	}
+	return nil
+}

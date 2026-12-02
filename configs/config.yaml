@@ -51,6 +51,8 @@ redis:
 cache:
   session_ttl: 720h     # session cache TTL (0 = never expire; 720h = 30 days recommended)
   profile_ttl: 720h     # user profile cache TTL (0 = never expire; 720h = 30 days recommended)
+  recent_history_ttl: 1h  # recent history hot cache TTL (0 = default 1h)
+  recent_history_max: 200 # messages kept per session for read-after-write (0 = default 200)
   use_zset_index: true  # ZSET time indexes instead of SCAN (recommended in production)
 
 consumer:
@@ -100,6 +102,7 @@ filewatcher:
   debounce: 2s
   state_file: "./data/.filewatcher_state.json"
   tenant_id: "default"
+  incremental: true   # append-only JSONL: read only new bytes; false = always full parse
 
 # Standalone file collector (file-adapter); ignored when the main service runs filewatcher.
 adapter:

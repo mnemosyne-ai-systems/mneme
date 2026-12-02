@@ -16,6 +16,7 @@ import (
 	"github.com/mnemosyne-ai-systems/mneme/internal/service"
 	"github.com/mnemosyne-ai-systems/mneme/pkg/messagebus"
 	"github.com/mnemosyne-ai-systems/mneme/pkg/models"
+	"github.com/mnemosyne-ai-systems/mneme/pkg/storage"
 )
 
 type stubReader struct {
@@ -31,7 +32,7 @@ func newTestServer(reader ProfileReader) (http.Handler, *messagebus.MemoryBus) {
 	bus := messagebus.NewMemoryBus()
 	ingest := service.NewIngestService(bus, service.Topics{History: "h", Traces: "t", Memory: "m"})
 	return NewRouter(RouterOptions{
-		History:        NewHistoryHandler(ingest, nil, nil),
+		History:        NewHistoryHandler(ingest, nil, nil, nil),
 		Traces:         NewTracesHandler(ingest),
 		Memory:         NewMemoryHandler(ingest, reader),
 		Health:         NewHealthHandler(),
@@ -384,7 +385,7 @@ func newSessionsServer(reader SessionSummaryReader, writer SessionSummaryWriter)
 	bus := messagebus.NewMemoryBus()
 	ingest := service.NewIngestService(bus, service.Topics{History: "h", Traces: "t", Memory: "m"})
 	return NewRouter(RouterOptions{
-		History:  NewHistoryHandler(ingest, nil, nil),
+		History:  NewHistoryHandler(ingest, nil, nil, nil),
 		Memory:   NewMemoryHandler(ingest, nil),
 		Sessions: NewSessionsHandler(reader, writer),
 		Health:   NewHealthHandler(),
@@ -598,7 +599,7 @@ func TestAdminUserAndSessionLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	h := newAdminServer(NewAdminHandler(profiles, sessions, service.NewMemoryAuditStore(), "", nil, nil))
+	h := newAdminServer(NewAdminHandler(profiles, sessions, service.NewMemoryAuditStore(), "", nil, nil, nil))
 
 	// 列表用户
 	rr := doJSON(t, h, http.MethodGet, "/users", "", map[string]string{HeaderTenantID: "t1"})
@@ -653,10 +654,161 @@ func TestAdminUserAndSessionLifecycle(t *testing.T) {
 	}
 }
 
+type stubRecentHistory struct {
+	msgs []*models.HistoryMessage
+}
+
+func (s *stubRecentHistory) Append(_ context.Context, msgs []*models.HistoryMessage) error {
+	s.msgs = append(s.msgs, msgs...)
+	return nil
+}
+
+func (s *stubRecentHistory) Recent(_ context.Context, tenant, sessionID string, limit int) ([]*models.HistoryMessage, error) {
+	out := make([]*models.HistoryMessage, 0, len(s.msgs))
+	for _, msg := range s.msgs {
+		if msg.TenantID == tenant && msg.SessionID == sessionID {
+			out = append(out, msg)
+		}
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return out, nil
+}
+
+func TestHistoryBatchWritesRecentHistory(t *testing.T) {
+	bus := messagebus.NewMemoryBus()
+	ingest := service.NewIngestService(bus, service.Topics{History: "h", Traces: "t", Memory: "m"})
+	recent := &stubRecentHistory{}
+	h := NewRouter(RouterOptions{
+		History: NewHistoryHandler(ingest, nil, nil, recent),
+		Health:  NewHealthHandler(),
+	})
+
+	body := `{"messages":[
+		{"session_id":"s1","user_id":"u1","role":"user","content":"hello"},
+		{"session_id":"s1","user_id":"u1","role":"assistant","content":"world"}
+	]}`
+	rr := doJSON(t, h, http.MethodPost, "/api/v1/history/batch", body, map[string]string{HeaderTenantID: "t1"})
+	if rr.Code != http.StatusAccepted {
+		t.Fatalf("status = %d body = %s", rr.Code, rr.Body.String())
+	}
+	if len(recent.msgs) != 2 {
+		t.Fatalf("recent messages = %d, want 2", len(recent.msgs))
+	}
+	for i, msg := range recent.msgs {
+		if msg.MessageID == "" {
+			t.Errorf("message %d missing normalized message_id", i)
+		}
+		if msg.TenantID != "t1" || msg.SessionID != "s1" {
+			t.Errorf("message %d = %+v", i, msg)
+		}
+	}
+}
+
+func TestAdminSessionHistoryMergesRecentAndClickHouse(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	sessions := service.NewMemorySessionSummaryStore(nil)
+	if err := sessions.SaveSessionInfo(ctx, "t1", "s1", "u1", base, base); err != nil {
+		t.Fatal(err)
+	}
+
+	ch := storage.NewMockInserter()
+	ch.History = []*models.HistoryMessage{
+		{MessageID: "m1", TenantID: "t1", SessionID: "s1", UserID: "u1", Role: "user", Content: "one", CreatedAt: base},
+		{MessageID: "m2", TenantID: "t1", SessionID: "s1", UserID: "u1", Role: "assistant", Content: "two", CreatedAt: base.Add(time.Minute)},
+	}
+	// m2 同时存在于 Redis 与 ClickHouse，应去重；m3 尚未落库，应立即可见。
+	recent := &stubRecentHistory{msgs: []*models.HistoryMessage{
+		{MessageID: "m2", TenantID: "t1", SessionID: "s1", UserID: "u1", Role: "assistant", Content: "two", CreatedAt: base.Add(time.Minute)},
+		{MessageID: "m3", TenantID: "t1", SessionID: "s1", UserID: "u1", Role: "user", Content: "three", CreatedAt: base.Add(2 * time.Minute)},
+	}}
+
+	h := newAdminServer(NewAdminHandler(nil, sessions, service.NewMemoryAuditStore(), "", nil, ch, recent))
+	rr := doJSON(t, h, http.MethodGet, "/sessions/s1/history?limit=10", "", map[string]string{HeaderTenantID: "t1"})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %s", rr.Code, rr.Body.String())
+	}
+	var resp models.APIResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	data := resp.Data.(map[string]interface{})
+	history := data["history"].([]interface{})
+	if len(history) != 3 {
+		t.Fatalf("history len = %d, want 3 (%v)", len(history), history)
+	}
+	want := []string{"m1", "m2", "m3"}
+	for i, item := range history {
+		msg := item.(map[string]interface{})
+		if msg["message_id"] != want[i] {
+			t.Errorf("history[%d].message_id = %v, want %s", i, msg["message_id"], want[i])
+		}
+	}
+
+	// 默认 offset=0 应返回最新一页，验证刚写入的消息不会因为 ClickHouse 延迟而缺失。
+	rr = doJSON(t, h, http.MethodGet, "/sessions/s1/history?limit=1", "", map[string]string{HeaderTenantID: "t1"})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("limit status = %d body = %s", rr.Code, rr.Body.String())
+	}
+	_ = json.Unmarshal(rr.Body.Bytes(), &resp)
+	data = resp.Data.(map[string]interface{})
+	history = data["history"].([]interface{})
+	if len(history) != 1 || history[0].(map[string]interface{})["message_id"] != "m3" {
+		t.Fatalf("latest page = %v, want [m3]", history)
+	}
+
+	// offset=1 表示跳过最新 1 条，返回上一条。
+	rr = doJSON(t, h, http.MethodGet, "/sessions/s1/history?limit=1&offset=1", "", map[string]string{HeaderTenantID: "t1"})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("offset status = %d body = %s", rr.Code, rr.Body.String())
+	}
+	_ = json.Unmarshal(rr.Body.Bytes(), &resp)
+	data = resp.Data.(map[string]interface{})
+	history = data["history"].([]interface{})
+	if len(history) != 1 || history[0].(map[string]interface{})["message_id"] != "m2" {
+		t.Fatalf("offset page = %v, want [m2]", history)
+	}
+}
+
+func TestAdminSessionHistoryWithoutSessionStore(t *testing.T) {
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ch := storage.NewMockInserter()
+	ch.History = []*models.HistoryMessage{
+		{MessageID: "m1", TenantID: "t1", SessionID: "s1", UserID: "u1", Role: "user", Content: "one", CreatedAt: base},
+	}
+	recent := &stubRecentHistory{msgs: []*models.HistoryMessage{
+		{MessageID: "m2", TenantID: "t1", SessionID: "s1", UserID: "u1", Role: "assistant", Content: "two", CreatedAt: base.Add(time.Minute)},
+	}}
+	h := newAdminServer(NewAdminHandler(nil, nil, nil, "", nil, ch, recent))
+
+	rr := doJSON(t, h, http.MethodGet, "/sessions/s1/history", "", map[string]string{HeaderTenantID: "t1"})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %s", rr.Code, rr.Body.String())
+	}
+	var resp models.APIResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	data := resp.Data.(map[string]interface{})
+	if data["session_id"] != "s1" || data["user_id"] != "u1" {
+		t.Errorf("data = %v", data)
+	}
+	if history := data["history"].([]interface{}); len(history) != 2 {
+		t.Errorf("history len = %d, want 2", len(history))
+	}
+
+	rr = doJSON(t, h, http.MethodGet, "/sessions/missing/history", "", map[string]string{HeaderTenantID: "t1"})
+	if rr.Code != http.StatusNotFound {
+		t.Errorf("missing session status = %d, want 404", rr.Code)
+	}
+}
+
 func TestAdminTokenGuard(t *testing.T) {
 	profiles := service.NewMemoryProfileStore(nil)
 	sessions := service.NewMemorySessionSummaryStore(nil)
-	h := newAdminServer(NewAdminHandler(profiles, sessions, service.NewMemoryAuditStore(), "secret", nil, nil))
+	h := newAdminServer(NewAdminHandler(profiles, sessions, service.NewMemoryAuditStore(), "secret", nil, nil, nil))
 
 	// 无令牌 → 401
 	rr := doJSON(t, h, http.MethodGet, "/users", "", map[string]string{HeaderTenantID: "t1"})
@@ -681,7 +833,7 @@ func TestAdminCursorSoftDeleteAndAudit(t *testing.T) {
 	profiles := service.NewMemoryProfileStore(nil)
 	sessions := service.NewMemorySessionSummaryStore(nil)
 	audit := service.NewMemoryAuditStore()
-	h := newAdminServer(NewAdminHandler(profiles, sessions, audit, "", nil, nil))
+	h := newAdminServer(NewAdminHandler(profiles, sessions, audit, "", nil, nil, nil))
 
 	// 创建 3 个会话，结束时间递增（用于验证按时间倒序）。
 	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)

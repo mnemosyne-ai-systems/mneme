@@ -26,6 +26,8 @@ type Config struct {
 	TenantID   string
 	// ScanOnStart 为 true 时启动后先全量扫描一次已有文件。
 	ScanOnStart bool
+	// Incremental 为 nil 时默认开启增量读取；显式 false 时退化为每次全量解析。
+	Incremental *bool
 }
 
 func (c Config) withDefaults() Config {
@@ -37,6 +39,10 @@ func (c Config) withDefaults() Config {
 	}
 	if c.TenantID == "" {
 		c.TenantID = "default"
+	}
+	if c.Incremental == nil {
+		enabled := true
+		c.Incremental = &enabled
 	}
 	return c
 }
@@ -212,40 +218,111 @@ func (w *Watcher) schedule(ctx context.Context, path string) {
 func (w *Watcher) ProcessFile(ctx context.Context, path string) error {
 	ext := strings.ToLower(filepath.Ext(path))
 
-	should, mark, err := w.state.ShouldProcess(path)
+	plan, err := w.state.Plan(path, w.incremental())
 	if err != nil {
 		metrics.FileWatcherFilesTotal.WithLabelValues(ext, "error").Inc()
 		return err
 	}
-	if !should {
+	if plan.Kind == planSkip {
 		metrics.FileWatcherFilesTotal.WithLabelValues(ext, "skipped").Inc()
+		metrics.FileWatcherParseTotal.WithLabelValues(ext, "skip", plan.Reason).Inc()
 		logger.L().WithField("file", path).Debug("file unchanged, skipped")
 		return nil
 	}
 
-	msgs, err := w.registry.Parse(path, w.cfg.TenantID)
+	res, err := w.registry.ParseFrom(path, w.cfg.TenantID, plan.Cursor)
 	if err != nil {
 		metrics.FileWatcherFilesTotal.WithLabelValues(ext, "error").Inc()
 		return err
 	}
-	if len(msgs) == 0 {
-		w.state.Commit(path, mark)
-		metrics.FileWatcherFilesTotal.WithLabelValues(ext, "empty").Inc()
-		return w.state.Save()
+
+	if len(res.Messages) > 0 {
+		if err := w.ingest.PublishHistoryBatch(ctx, res.Messages); err != nil {
+			metrics.FileWatcherFilesTotal.WithLabelValues(ext, "error").Inc()
+			return fmt.Errorf("filewatcher: publish %s: %w", path, err)
+		}
 	}
 
-	if err := w.ingest.PublishHistoryBatch(ctx, msgs); err != nil {
-		metrics.FileWatcherFilesTotal.WithLabelValues(ext, "error").Inc()
-		return fmt.Errorf("filewatcher: publish %s: %w", path, err)
+	mark := fileMark{Size: res.FileSize, ModUnix: res.ModUnix, ModNano: res.ModNano}
+	if res.Streaming {
+		mark.Offset = res.Next.Offset
+		mark.Line = res.Next.Line
+		mark.TailNoNL = res.Next.TailNoNL
+		mark.LastLineAt = res.Next.LastLineAt
+		mark.Resume = res.Next.Resume
+		if mark.Offset > mark.Size {
+			resetCursor(&mark)
+		}
+		head, tail, ferr := fingerprintFile(path, mark.Offset)
+		if ferr != nil {
+			logger.L().WithError(ferr).WithField("file", path).Warn("fingerprint after parse failed; next change will full parse")
+		} else {
+			mark.HeadHash, mark.TailHash = head, tail
+		}
+		if mark.TailNoNL && mark.LastLineAt >= 0 && mark.LastLineAt <= mark.Size {
+			last, herr := hashRange(path, mark.LastLineAt, mark.Size)
+			if herr != nil {
+				logger.L().WithError(herr).WithField("file", path).Warn("tail hash after parse failed; next change will full parse")
+			} else {
+				mark.LastLineHash = last
+			}
+		}
+	} else {
+		mark.NonStreaming = true
 	}
 
+	// 解析期间文件继续变化时，下一轮强制全量，避免把新增字节误判为已处理。
+	if info, statErr := os.Stat(path); statErr == nil {
+		if info.Size() != res.FileSize || info.ModTime().UnixNano() != res.ModNano {
+			resetCursor(&mark)
+		}
+	}
 	w.state.Commit(path, mark)
-	metrics.FileWatcherFilesTotal.WithLabelValues(ext, "success").Inc()
+
+	mode := "full"
+	reason := plan.Reason
+	switch {
+	case res.Fallback:
+		reason = "fallback"
+	case res.Streaming && plan.Kind == planIncremental:
+		mode = "incremental"
+	case !res.Streaming && plan.Kind == planIncremental:
+		reason = "unsupported"
+	}
+	metrics.FileWatcherParseTotal.WithLabelValues(ext, mode, reason).Inc()
+	metrics.FileWatcherBytesReadTotal.WithLabelValues(ext, mode).Add(float64(res.BytesRead))
+
+	if len(res.Messages) == 0 {
+		metrics.FileWatcherFilesTotal.WithLabelValues(ext, "empty").Inc()
+	} else {
+		metrics.FileWatcherFilesTotal.WithLabelValues(ext, "success").Inc()
+	}
 	logger.L().WithFields(map[string]interface{}{
-		"file":     path,
-		"messages": len(msgs),
+		"file":       path,
+		"messages":   len(res.Messages),
+		"mode":       mode,
+		"reason":     reason,
+		"offset":     mark.Offset,
+		"line":       mark.Line,
+		"bytes_read": res.BytesRead,
 	}).Info("file processed")
 	return w.state.Save()
+}
+
+func (w *Watcher) incremental() bool {
+	return w.cfg.Incremental == nil || *w.cfg.Incremental
+}
+
+// resetCursor 清空增量游标，使下一次处理强制全量解析。
+func resetCursor(mark *fileMark) {
+	mark.Offset = 0
+	mark.Line = 0
+	mark.TailNoNL = false
+	mark.LastLineAt = 0
+	mark.LastLineHash = ""
+	mark.HeadHash = ""
+	mark.TailHash = ""
+	mark.Resume = nil
 }
 
 // supported 判断扩展名是否在白名单内，并排除临时文件。

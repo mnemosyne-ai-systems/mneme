@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -31,12 +33,13 @@ type AdminHandler struct {
 	summarizer SessionSummarizer
 	audit      service.AuditStore
 	inserter   storage.BatchInserter
+	recent     service.RecentHistoryStore
 	token      string
 }
 
-// NewAdminHandler 创建后台管理 handler。profiles/sessions/audit/summarizer/inserter 可为 nil。
-func NewAdminHandler(profiles service.ProfileStore, sessions service.SessionSummaryStore, audit service.AuditStore, token string, summarizer SessionSummarizer, inserter storage.BatchInserter) *AdminHandler {
-	return &AdminHandler{profiles: profiles, sessions: sessions, audit: audit, token: token, summarizer: summarizer, inserter: inserter}
+// NewAdminHandler 创建后台管理 handler。profiles/sessions/audit/summarizer/inserter/recent 可为 nil。
+func NewAdminHandler(profiles service.ProfileStore, sessions service.SessionSummaryStore, audit service.AuditStore, token string, summarizer SessionSummarizer, inserter storage.BatchInserter, recent service.RecentHistoryStore) *AdminHandler {
+	return &AdminHandler{profiles: profiles, sessions: sessions, audit: audit, token: token, summarizer: summarizer, inserter: inserter, recent: recent}
 }
 
 // Register 注册后台管理路由到给定子路由（前缀 /admin/api）。
@@ -338,51 +341,176 @@ func (h *AdminHandler) GetSessionHistory(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	sessionID := mux.Vars(r)["session_id"]
-	if h.sessions == nil {
-		writeError(w, http.StatusNotFound, CodeNotFound, "session store not configured")
-		return
-	}
-	sum, err := h.sessions.GetSummary(r.Context(), tenant, sessionID)
-	if err != nil {
-		logger.FromContext(r.Context()).WithError(err).Error("admin get session failed")
-		internalError(w, "failed to read session")
-		return
-	}
-	if sum == nil {
-		writeError(w, http.StatusNotFound, CodeNotFound, "session not found")
-		return
-	}
-	// 从 ClickHouse 读取完整历史消息
-	var history []*models.HistoryMessage
-	if h.inserter != nil {
-		limit := 500
-		offset := 0
-		if l := r.URL.Query().Get("limit"); l != "" {
-			if v, err := strconv.Atoi(l); err == nil && v > 0 {
-				limit = v
-			}
-		}
-		if o := r.URL.Query().Get("offset"); o != "" {
-			if v, err := strconv.Atoi(o); err == nil && v >= 0 {
-				offset = v
-			}
-		}
-		history, err = h.inserter.QueryHistoryBySession(r.Context(), tenant, sessionID, limit, offset)
+
+	// 有会话存储时继续用它做软删除校验；未启用会话总结时仍可直接查询历史消息。
+	var sum *models.SessionSummary
+	if h.sessions != nil {
+		var err error
+		sum, err = h.sessions.GetSummary(r.Context(), tenant, sessionID)
 		if err != nil {
-			logger.FromContext(r.Context()).WithError(err).Error("admin query session history failed")
-			internalError(w, "failed to query history")
+			logger.FromContext(r.Context()).WithError(err).Error("admin get session failed")
+			internalError(w, "failed to read session")
+			return
+		}
+		if sum == nil {
+			writeError(w, http.StatusNotFound, CodeNotFound, "session not found")
 			return
 		}
 	}
+
+	limit := 500
+	offset := 0
+	if l := r.URL.Query().Get("limit"); l != "" {
+		if v, err := strconv.Atoi(l); err == nil && v > 0 {
+			limit = v
+		}
+	}
+	if o := r.URL.Query().Get("offset"); o != "" {
+		if v, err := strconv.Atoi(o); err == nil && v >= 0 {
+			offset = v
+		}
+	}
+	history, err := h.queryHistory(r.Context(), tenant, sessionID, limit, offset)
+	if err != nil {
+		logger.FromContext(r.Context()).WithError(err).Error("admin query session history failed")
+		internalError(w, "failed to query history")
+		return
+	}
+	if sum == nil && len(history) == 0 {
+		writeError(w, http.StatusNotFound, CodeNotFound, "session not found")
+		return
+	}
+
+	outSessionID := sessionID
+	userID := ""
+	summary := ""
+	messageCount := 0
+	var startedAt, endedAt time.Time
+	if sum != nil {
+		outSessionID = sum.SessionID
+		userID = sum.UserID
+		summary = sum.Summary
+		messageCount = sum.MessageCount
+		startedAt = sum.StartedAt
+		endedAt = sum.EndedAt
+	} else {
+		userID = history[0].UserID
+		messageCount = len(history)
+		startedAt = history[0].CreatedAt
+		endedAt = history[len(history)-1].CreatedAt
+	}
 	writeOK(w, map[string]interface{}{
-		"session_id":    sum.SessionID,
-		"user_id":       sum.UserID,
-		"summary":       sum.Summary,
-		"message_count": sum.MessageCount,
-		"started_at":    sum.StartedAt,
-		"ended_at":      sum.EndedAt,
+		"session_id":    outSessionID,
+		"user_id":       userID,
+		"summary":       summary,
+		"message_count": messageCount,
+		"started_at":    startedAt,
+		"ended_at":      endedAt,
 		"history":       history,
 	})
+}
+
+// maxHistoryFetch 限制单次历史查询从 ClickHouse 拉取的最大条数，避免 offset 过大拖垮查询。
+const maxHistoryFetch = 10000
+
+// queryHistory 合并 Redis 最近消息与 ClickHouse 已落库消息，并按“最新优先”的 offset 语义分页。
+// 返回的每一页内部仍按 created_at 升序，兼容现有调用方。
+func (h *AdminHandler) queryHistory(ctx context.Context, tenant, sessionID string, limit, offset int) ([]*models.HistoryMessage, error) {
+	if limit <= 0 {
+		limit = 500
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	fetch := limit + offset
+	if fetch < limit || fetch > maxHistoryFetch {
+		fetch = maxHistoryFetch
+	}
+
+	// Redis 与 ClickHouse 互不依赖，并行读取以降低查询延迟。
+	var (
+		chMsgs     []*models.HistoryMessage
+		recentMsgs []*models.HistoryMessage
+		chErr      error
+		recentErr  error
+		wg         sync.WaitGroup
+	)
+	if h.inserter != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			chMsgs, chErr = h.inserter.QueryRecentHistoryBySession(ctx, tenant, sessionID, fetch)
+		}()
+	}
+	if h.recent != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			recentMsgs, recentErr = h.recent.Recent(ctx, tenant, sessionID, fetch)
+		}()
+	}
+	wg.Wait()
+
+	if chErr != nil {
+		return nil, chErr
+	}
+	if recentErr != nil {
+		// 热缓存故障不应阻断历史查询，继续使用 ClickHouse 结果。
+		logger.FromContext(ctx).WithError(recentErr).Warn("read recent history cache failed")
+	}
+	merged := mergeHistoryMessages(chMsgs, recentMsgs)
+	return pageHistoryNewest(merged, limit, offset), nil
+}
+
+// mergeHistoryMessages 按 message_id 去重，并按 created_at 升序合并多路历史消息。
+func mergeHistoryMessages(parts ...[]*models.HistoryMessage) []*models.HistoryMessage {
+	total := 0
+	for _, part := range parts {
+		total += len(part)
+	}
+	out := make([]*models.HistoryMessage, 0, total)
+	seen := make(map[string]struct{}, total)
+	for _, part := range parts {
+		for _, msg := range part {
+			if msg == nil {
+				continue
+			}
+			key := msg.MessageID
+			if key == "" {
+				key = msg.TenantID + "\x1f" + msg.SessionID + "\x1f" +
+					msg.CreatedAt.Format(time.RFC3339Nano) + "\x1f" + msg.Role + "\x1f" + msg.Content
+			}
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, msg)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].MessageID < out[j].MessageID
+		}
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
+	return out
+}
+
+// pageHistoryNewest 从最新消息开始计算 offset，返回最新的第 offset+1..offset+limit 条，
+// 页内保持升序。这样默认查询（offset=0）总能拿到刚写入的消息。
+func pageHistoryNewest(messages []*models.HistoryMessage, limit, offset int) []*models.HistoryMessage {
+	if limit <= 0 {
+		return []*models.HistoryMessage{}
+	}
+	end := len(messages) - offset
+	if end <= 0 {
+		return []*models.HistoryMessage{}
+	}
+	start := end - limit
+	if start < 0 {
+		start = 0
+	}
+	return messages[start:end]
 }
 
 // ExportSession 处理 GET /admin/api/sessions/{session_id}/export。

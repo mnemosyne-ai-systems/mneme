@@ -1,7 +1,6 @@
 package filewatcher
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -81,59 +80,61 @@ func (a *qwenCodeAdapter) Parse(path, tenantID string) ([]*models.HistoryMessage
 	if strings.EqualFold(filepath.Ext(path), ".json") {
 		return a.parseSession(path, tenantID)
 	}
-	return a.parseTranscript(path, tenantID)
+	res, err := a.parseTranscriptFrom(path, tenantID, Cursor{}, false)
+	return res.Messages, err
 }
 
-// parseTranscript 解析新版 JSONL：每条 user / assistant / tool_result 记录携带完整的 Content。
-func (a *qwenCodeAdapter) parseTranscript(path, tenantID string) ([]*models.HistoryMessage, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("filewatcher: open %s: %w", path, err)
+func (a *qwenCodeAdapter) ParseFrom(path, tenantID string, from Cursor) (ParseResult, error) {
+	if strings.EqualFold(filepath.Ext(path), ".json") {
+		return parseNonStreaming(path, func() ([]*models.HistoryMessage, error) {
+			return a.parseSession(path, tenantID)
+		})
 	}
-	defer func() { _ = f.Close() }()
+	return a.parseTranscriptFrom(path, tenantID, from, true)
+}
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
-
+// parseTranscriptFrom 解析新版 JSONL：每条 user / assistant / tool_result 记录携带完整的 Content。
+func (a *qwenCodeAdapter) parseTranscriptFrom(path, tenantID string, from Cursor, allowIncomplete bool) (ParseResult, error) {
 	sessionFallback := deriveSessionID(path)
 	var out []*models.HistoryMessage
-	lineNo := 0
-	for scanner.Scan() {
-		lineNo++
-		line := strings.TrimSpace(scanner.Text())
+	cursor, stats, err := scanFileLines(path, from, allowIncomplete, func(lineNo int64, raw []byte, terminated bool) error {
+		line := strings.TrimSpace(string(raw))
 		if line == "" {
-			continue
+			return nil
 		}
 		var rec qwenRecord
 		if err := json.Unmarshal([]byte(line), &rec); err != nil {
-			// 会话文件可能正在追加，跳过不完整的行。
-			continue
+			// 会话文件可能正在追加：增量模式下不消费未完成的末尾行。
+			if allowIncomplete && !terminated {
+				return errIncompleteLine
+			}
+			return nil
 		}
 		if rec.Message == nil || rec.Subtype != "" {
-			continue
+			return nil
 		}
 		switch rec.Type {
 		case "user", "assistant", "tool_result":
 		default:
-			continue
+			return nil
 		}
 		text := qwenPartsText(rec.Message.Parts)
 		if text == "" {
-			continue
+			return nil
 		}
 		role := normalizeRole(rec.Message.Role)
 		if role == "" {
 			role = normalizeRole(rec.Type)
 		}
 		if role == "" {
-			continue
+			return nil
 		}
 		if rec.Type == "tool_result" {
 			role = models.RoleTool
 		}
 
 		msg := &models.HistoryMessage{
-			MessageID: firstNonEmpty(rec.UUID, rec.Message.ID, deriveID(path, strconv.Itoa(lineNo)+text)),
+			MessageID: firstNonEmpty(rec.UUID, rec.Message.ID, deriveID(path, strconv.FormatInt(lineNo, 10)+text)),
 			TenantID:  tenantID,
 			SessionID: firstNonEmpty(rec.SessionID, sessionFallback),
 			Role:      role,
@@ -150,12 +151,24 @@ func (a *qwenCodeAdapter) parseTranscript(path, tenantID string) ([]*models.Hist
 			"cwd":       rec.Cwd,
 			"sidechain": rec.IsSidechain,
 		})
+		if err := validateFrameworkLine(path, lineNo, msg); err != nil {
+			return err
+		}
 		out = append(out, msg)
+		return nil
+	})
+	if err != nil {
+		return ParseResult{}, err
 	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("filewatcher: scan %s: %w", path, err)
-	}
-	return validateFrameworkMessages(path, out)
+	return ParseResult{
+		Messages:  out,
+		Next:      cursor,
+		BytesRead: stats.BytesRead,
+		FileSize:  stats.FileSize,
+		ModUnix:   stats.ModUnix,
+		ModNano:   stats.ModNano,
+		Streaming: true,
+	}, nil
 }
 
 // parseSession 解析旧版整文件 JSON。
@@ -215,3 +228,5 @@ func qwenPartsText(parts []qwenPart) string {
 	}
 	return strings.TrimSpace(strings.Join(out, "\n\n"))
 }
+
+var _ IncrementalParser = (*qwenCodeAdapter)(nil)

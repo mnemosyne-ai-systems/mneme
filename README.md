@@ -78,11 +78,11 @@ Consumer    Consumer        Consumer          Consumer          Consumer
 ┌───────▼─────────┐          ┌───────────▼────────────┐
 │ ClickHouse(cold)│          │   Redis (hot, TTL)      │
 │ history_message │          │  profile / session Hash │
-│ agent_traces    │          │  ZSET time index / ver  │
-│ entity_memory   │          │  bloom filter          │
-│ session_summary │          └───────────┬────────────┘
-│ audit_log       │                      │  miss → read-through CH
-└─────────────────┘                      │
+│ agent_traces    │          │  recent history List    │
+│ entity_memory   │          │  ZSET time index / ver  │
+│ session_summary │          │  bloom filter          │
+│ audit_log       │          └───────────┬────────────┘
+└─────────────────┘                      │  miss → read-through CH
                              ┌────────────▼────────────┐
                              │  Query API + /admin      │
                              └─────────────────────────┘
@@ -188,7 +188,7 @@ A ready-to-run collection of requests lives in [mneme.http](mneme.http) (Intelli
 | `DELETE` | `/admin/api/users/{user_id}` | Delete a user (`?hard=true` for a permanent delete) |
 | `GET` | `/admin/api/sessions` | Search session summaries (`user_id`, `q`, `start_time`, `end_time`, cursor) |
 | `GET` | `/admin/api/sessions/{session_id}` | Session detail |
-| `GET` | `/admin/api/sessions/{session_id}/history` | Full session history read from ClickHouse |
+| `GET` | `/admin/api/sessions/{session_id}/history` | Session history: Redis recent cache first, ClickHouse for older messages |
 | `GET` | `/admin/api/sessions/{session_id}/export` | Export session data |
 | `DELETE` | `/admin/api/sessions/{session_id}` | Delete a session (`?hard=true` for a permanent delete) |
 | `POST` | `/admin/api/sessions/summarize` | Trigger a summary pass immediately |
@@ -223,6 +223,8 @@ values, e.g. `MNEME_SERVER_PORT`). Frequently used keys:
 | `clickhouse` | `max_batch_bytes` | `10485760` | Max bytes per batch (protects against OOM) |
 | `redis` | `pool_size` | `80` | Connection pool size |
 | `cache` | `session_ttl` / `profile_ttl` | `720h` | Hot-data TTL (**`0` means never expire**) |
+| `cache` | `recent_history_ttl` | `1h` | Read-after-write history cache TTL |
+| `cache` | `recent_history_max` | `200` | Messages kept per session for immediate history reads |
 | `cache` | `use_zset_index` | `true` | Use ZSET time indexes instead of `SCAN` |
 | `consumer` | `session_summary_interval` | `10m` | Session summarization cycle |
 | `consumer` | `history_profile_interval` | `10m` | Profile extraction cycle |
@@ -234,6 +236,7 @@ values, e.g. `MNEME_SERVER_PORT`). Frequently used keys:
 | `telemetry` | `metrics_enabled` | `true` | Expose `/metrics` |
 | `telemetry` | `tracing_enabled` | `false` | Export traces over OTLP |
 | `admin` | `enabled` / `token` | `true` / empty | Admin console switch and static token |
+| `filewatcher` | `incremental` | `true` | Append-only JSONL: read only new bytes; `false` forces full parses |
 | `archiver` | `enabled` / `retain_months` | `false` / `3` | ClickHouse → Parquet → object storage |
 
 > **Production checklist**: always set a non-empty `admin.token`, and put tenant-level authn/authz
@@ -297,6 +300,8 @@ Hot reads fall through to ClickHouse on a miss and repopulate Redis.
 | `memory_extract_total` / `trace_aggregation_flush_total` | Counter | Extraction and aggregation runs |
 | `evolution_total` | Counter | Summary evolution outcomes (`stage=session/user`, `result=evolved/skipped/error`) |
 | `quality_check_total` | Counter | Data quality check results |
+| `filewatcher_parse_total` | Counter | File parse decisions (`mode=skip/incremental/full`, `reason=append/truncated/rewritten/...`) |
+| `filewatcher_bytes_read_total` | Counter | Bytes read while parsing watched files (`mode=incremental/full`) |
 | `mneme_write_queue_size` / `mneme_write_duration_seconds` | Gauge / Histogram | Write backlog and write latency |
 
 **Tracing**: set `telemetry.tracing_enabled: true` to export over OTLP HTTP. `otelhttp` injects the
@@ -353,6 +358,14 @@ single directory can mix formats:
 | Claude export | `.json` | `conversations.json` containing `chat_messages` |
 | ChatGPT export | `.json` | `conversations.json` containing `mapping`; follows `current_node` |
 | Generic | `.md` / `.jsonl` / `.json` / `.txt` | Frontmatter Markdown, record arrays, plain text |
+
+Append-only JSONL sources are read incrementally: the state file stores a byte offset, line count,
+and head/tail fingerprints. Appends read only the new bytes, while truncation, in-place rewrites, or
+fingerprint mismatches automatically fall back to a full parse. A batch is published before its
+cursor is committed, so a delivery failure is retried (at-least-once). Set
+`filewatcher.incremental: false` to force full parses; `.json`, `.md`, and `.txt` files are always
+parsed in full. Codex rollouts additionally keep a small per-file resume (session, cwd, model, and
+recent content hashes) so `response_item` / `event_msg` duplicates are suppressed across batches.
 
 Message IDs are stable across re-scans (source UUIDs when present, otherwise a content hash), and
 `metadata.framework` records the detected source. Unrecognised JSON falls back to the generic parser;

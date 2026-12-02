@@ -138,6 +138,7 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 	}
 	ingest := service.NewIngestService(producer, topics)
 	profileStore := service.NewRedisProfileStore(redisClient, app.inserter, cfg.Cache.ProfileTTL, cfg.Cache.UseZSetIndex)
+	recentHistoryStore := service.NewRedisRecentHistoryStore(redisClient, cfg.Cache.RecentHistoryTTL, cfg.Cache.RecentHistoryMax)
 	extractor := service.NewLLMExtractor(service.LLMConfig{
 		Enabled:   cfg.Memory.LLM.Enabled,
 		Endpoint:  cfg.Memory.LLM.Endpoint,
@@ -262,6 +263,7 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 			StateFile:   cfg.FileWatcher.StateFile,
 			TenantID:    cfg.FileWatcher.TenantID,
 			ScanOnStart: true,
+			Incremental: &cfg.FileWatcher.Incremental,
 		}, ingest)
 		if err != nil {
 			app.cleanup(ctx)
@@ -294,7 +296,7 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 
 	// HTTP
 	routerOpts := api.RouterOptions{
-		History:        api.NewHistoryHandler(ingest, profileStore, app.sessionStore),
+		History:        api.NewHistoryHandler(ingest, profileStore, app.sessionStore, recentHistoryStore),
 		Traces:         api.NewTracesHandler(ingest),
 		Memory:         api.NewMemoryHandler(ingest, profileStore),
 		Sessions:       api.NewSessionsHandler(app.sessionStore, app.sessionStore),
@@ -317,7 +319,7 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 		if app.sessionConsumer != nil {
 			summarizer = app.sessionConsumer
 		}
-		app.adminHandler = api.NewAdminHandler(profileStore, app.sessionStore, auditStore, cfg.Admin.Token, summarizer, app.inserter)
+		app.adminHandler = api.NewAdminHandler(profileStore, app.sessionStore, auditStore, cfg.Admin.Token, summarizer, app.inserter, recentHistoryStore)
 		routerOpts.Admin = app.adminHandler
 		routerOpts.AdminUI = api.NewAdminUIHandler(cfg.Admin.PageTitle)
 	}

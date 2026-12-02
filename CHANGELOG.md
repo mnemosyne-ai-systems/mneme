@@ -26,6 +26,25 @@ All notable changes to Mneme are documented in this file. The format follows
   `conversations.json` exports (following ChatGPT's `current_node` branch). Qwen Code's legacy
   single-file `.json` sessions are supported too. Unknown `.json` / `.jsonl` files fall back to the
   generic parser, and `metadata.framework` records the detected source.
+- **Real-time history reads** — `POST /api/v1/history*` now appends messages to a capped Redis
+  recent-history cache after publishing, so `GET /admin/api/sessions/{session_id}/history` can
+  return them immediately instead of waiting for the consumer/ClickHouse flush. The endpoint merges
+  Redis and ClickHouse by `message_id`, deduplicates, and paginates from the newest message
+  (`offset=0` returns the latest page). New keys: `cache.recent_history_ttl` (default `1h`) and
+  `cache.recent_history_max` (default `200`); new metrics:
+  `mnemosyne_mneme_recent_history_operations_total` and
+  `mnemosyne_mneme_recent_history_messages_total`. The admin history endpoint also works when
+  `consumer.session_summary_enabled` is disabled.
+- **Incremental `file-adapter` reads** — append-only JSONL sources (generic JSONL, Claude Code, Qwen
+  Code, Kimi CLI, Codex CLI) now store a byte/line cursor plus head/tail fingerprints in the watcher
+  state, so appends read only new bytes and restart safely. Truncation, in-place rewrites, and
+  fingerprint mismatches fall back to a full parse; a batch is published before the cursor advances,
+  keeping at-least-once delivery. Codex rollouts keep a per-file resume (session/cwd/model and recent
+  content hashes) to suppress `response_item` / `event_msg` duplicates across batches. New config:
+  `filewatcher.incremental` (default `true`); new metrics:
+  `mnemosyne_mneme_filewatcher_parse_total{ext,mode,reason}` and
+  `mnemosyne_mneme_filewatcher_bytes_read_total{ext,mode}`. `.json`, `.md`, and `.txt` files remain
+  full-parse formats.
 
 ### Changed
 

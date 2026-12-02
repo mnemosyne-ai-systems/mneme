@@ -64,6 +64,20 @@ var (
 		Help: "Total messages filtered as duplicates.",
 	}, []string{"pipeline"})
 
+	// RecentHistoryOperationsTotal 最近历史热缓存操作次数。
+	// op=write|read；result=ok|hit|miss|error。
+	RecentHistoryOperationsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "mnemosyne_mneme_recent_history_operations_total",
+		Help: "Total recent history cache operations.",
+	}, []string{"op", "result"})
+
+	// RecentHistoryMessagesTotal 最近历史热缓存处理的消息数。
+	// op=write|read。
+	RecentHistoryMessagesTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "mnemosyne_mneme_recent_history_messages_total",
+		Help: "Total messages handled by the recent history cache.",
+	}, []string{"op"})
+
 	// TraceAggregationFlushTotal 轨迹聚合刷新次数。
 	TraceAggregationFlushTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "mnemosyne_mneme_trace_aggregation_flush_total",
@@ -87,6 +101,18 @@ var (
 		Name: "mnemosyne_mneme_filewatcher_files_total",
 		Help: "Total files processed by the file watcher.",
 	}, []string{"ext", "result"})
+
+	// FileWatcherParseTotal 文件解析模式计数（skip / incremental / full）。
+	FileWatcherParseTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "mnemosyne_mneme_filewatcher_parse_total",
+		Help: "Total file parse decisions by mode and reason.",
+	}, []string{"ext", "mode", "reason"})
+
+	// FileWatcherBytesReadTotal 文件解析读取字节数。
+	FileWatcherBytesReadTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "mnemosyne_mneme_filewatcher_bytes_read_total",
+		Help: "Total bytes read while parsing watched files.",
+	}, []string{"ext", "mode"})
 
 	// AdapterPublishTotal 文件采集器批量投递结果计数（按消息数累计）。
 	AdapterPublishTotal = promauto.NewCounterVec(prometheus.CounterOpts{

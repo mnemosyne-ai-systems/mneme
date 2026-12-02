@@ -78,6 +78,10 @@ GET http://localhost:8080/admin
 GET http://localhost:8080/admin/api/users?limit=20
 X-Tenant-ID: t1
 
+### 后台：查看会话历史（Redis 最近消息 + ClickHouse 老数据，写入后立即可查）
+GET http://localhost:8080/admin/api/sessions/sess-demo-001/history?limit=100
+X-Tenant-ID: t1
+
 ### 后台：检索会话总结（按时间倒序，支持游标翻页）
 GET http://localhost:8080/admin/api/sessions?user_id=u1&q=部署&limit=20
 X-Tenant-ID: t1

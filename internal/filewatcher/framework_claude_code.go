@@ -1,10 +1,7 @@
 package filewatcher
 
 import (
-	"bufio"
 	"encoding/json"
-	"fmt"
-	"os"
 	"strconv"
 	"strings"
 
@@ -54,49 +51,50 @@ type claudeCodeUsage struct {
 }
 
 func (a *claudeCodeAdapter) Parse(path, tenantID string) ([]*models.HistoryMessage, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("filewatcher: open %s: %w", path, err)
-	}
-	defer func() { _ = f.Close() }()
+	res, err := a.parseFrom(path, tenantID, Cursor{}, false)
+	return res.Messages, err
+}
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+func (a *claudeCodeAdapter) ParseFrom(path, tenantID string, from Cursor) (ParseResult, error) {
+	return a.parseFrom(path, tenantID, from, true)
+}
 
+func (a *claudeCodeAdapter) parseFrom(path, tenantID string, from Cursor, allowIncomplete bool) (ParseResult, error) {
 	fallbackSession := deriveSessionID(path)
 	var out []*models.HistoryMessage
-	lineNo := 0
-	for scanner.Scan() {
-		lineNo++
-		line := strings.TrimSpace(scanner.Text())
+	cursor, stats, err := scanFileLines(path, from, allowIncomplete, func(lineNo int64, raw []byte, terminated bool) error {
+		line := strings.TrimSpace(string(raw))
 		if line == "" {
-			continue
+			return nil
 		}
 		var rec claudeCodeRecord
 		if err := json.Unmarshal([]byte(line), &rec); err != nil {
-			// 会话文件可能正在追加，跳过不完整的行。
-			continue
+			// 会话文件可能正在追加：增量模式下不消费未完成的末尾行。
+			if allowIncomplete && !terminated {
+				return errIncompleteLine
+			}
+			return nil
 		}
 		if rec.Message == nil || (rec.Type != "user" && rec.Type != "assistant") {
-			continue
+			return nil
 		}
 		text, hasToolResult := contentText(rec.Message.Content)
 		if text == "" {
-			continue
+			return nil
 		}
 		role := normalizeRole(rec.Message.Role)
 		if role == "" {
 			role = normalizeRole(rec.Type)
 		}
 		if role == "" {
-			continue
+			return nil
 		}
 		if hasToolResult && role == models.RoleUser {
 			role = models.RoleTool
 		}
 
 		msg := &models.HistoryMessage{
-			MessageID: firstNonEmpty(rec.UUID, rec.Message.ID, deriveID(path, strconv.Itoa(lineNo)+text)),
+			MessageID: firstNonEmpty(rec.UUID, rec.Message.ID, deriveID(path, strconv.FormatInt(lineNo, 10)+text)),
 			TenantID:  tenantID,
 			SessionID: firstNonEmpty(rec.SessionID, fallbackSession),
 			Role:      role,
@@ -112,10 +110,24 @@ func (a *claudeCodeAdapter) Parse(path, tenantID string) ([]*models.HistoryMessa
 			"cwd":       rec.Cwd,
 			"sidechain": rec.IsSidechain,
 		})
+		if err := validateFrameworkLine(path, lineNo, msg); err != nil {
+			return err
+		}
 		out = append(out, msg)
+		return nil
+	})
+	if err != nil {
+		return ParseResult{}, err
 	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("filewatcher: scan %s: %w", path, err)
-	}
-	return validateFrameworkMessages(path, out)
+	return ParseResult{
+		Messages:  out,
+		Next:      cursor,
+		BytesRead: stats.BytesRead,
+		FileSize:  stats.FileSize,
+		ModUnix:   stats.ModUnix,
+		ModNano:   stats.ModNano,
+		Streaming: true,
+	}, nil
 }
+
+var _ IncrementalParser = (*claudeCodeAdapter)(nil)

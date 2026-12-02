@@ -5,13 +5,12 @@
 package filewatcher
 
 import (
-	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -83,6 +82,79 @@ func (r *Registry) Parse(path, tenantID string) ([]*models.HistoryMessage, error
 		return nil, fmt.Errorf("filewatcher: unsupported extension %q", ext)
 	}
 	return p.Parse(path, tenantID)
+}
+
+// ParseFrom 按扩展名解析，并尽可能从 Cursor 继续读取。
+func (r *Registry) ParseFrom(path, tenantID string, from Cursor) (ParseResult, error) {
+	ext := strings.ToLower(filepath.Ext(path))
+	if ext == ".json" || ext == ".jsonl" {
+		if adapter := detectFramework(r.adapters, path, ext); adapter != nil {
+			return r.parseWithAdapter(path, tenantID, from, adapter)
+		}
+	}
+	p, ok := r.Get(ext)
+	if !ok {
+		return ParseResult{}, fmt.Errorf("filewatcher: unsupported extension %q", ext)
+	}
+	return r.parseWithParser(path, tenantID, from, p)
+}
+
+func (r *Registry) parseWithAdapter(path, tenantID string, from Cursor, adapter frameworkAdapter) (ParseResult, error) {
+	if incremental, ok := adapter.(IncrementalParser); ok {
+		res, err := incremental.ParseFrom(path, tenantID, from)
+		if errors.Is(err, ErrFullParseRequired) && !isZeroCursor(from) {
+			res, err = incremental.ParseFrom(path, tenantID, Cursor{})
+			res.Fallback = err == nil
+		}
+		if err != nil {
+			return ParseResult{}, fmt.Errorf("filewatcher: %s (%s): %w", path, adapter.Name(), err)
+		}
+		return res, nil
+	}
+	return parseNonStreaming(path, func() ([]*models.HistoryMessage, error) {
+		return adapter.Parse(path, tenantID)
+	})
+}
+
+func (r *Registry) parseWithParser(path, tenantID string, from Cursor, p Parser) (ParseResult, error) {
+	if incremental, ok := p.(IncrementalParser); ok {
+		res, err := incremental.ParseFrom(path, tenantID, from)
+		if errors.Is(err, ErrFullParseRequired) && !isZeroCursor(from) {
+			res, err = incremental.ParseFrom(path, tenantID, Cursor{})
+			res.Fallback = err == nil
+		}
+		if err != nil {
+			return ParseResult{}, err
+		}
+		return res, nil
+	}
+	return parseNonStreaming(path, func() ([]*models.HistoryMessage, error) {
+		return p.Parse(path, tenantID)
+	})
+}
+
+func isZeroCursor(c Cursor) bool {
+	return c.Offset == 0 && c.Line == 0 && !c.TailNoNL && c.LastLineAt == 0 && len(c.Resume) == 0
+}
+
+// parseNonStreaming 在解析前记录文件快照；解析期间文件增长时，
+// 下一次事件仍会看到 size 变化并重新处理。
+func parseNonStreaming(path string, parse func() ([]*models.HistoryMessage, error)) (ParseResult, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return ParseResult{}, fmt.Errorf("filewatcher: stat %s: %w", path, err)
+	}
+	msgs, err := parse()
+	if err != nil {
+		return ParseResult{}, err
+	}
+	return ParseResult{
+		Messages:  msgs,
+		BytesRead: info.Size(),
+		FileSize:  info.Size(),
+		ModUnix:   info.ModTime().Unix(),
+		ModNano:   info.ModTime().UnixNano(),
+	}, nil
 }
 
 // frontmatter 是 Markdown 文件头部的 YAML 元数据。
@@ -204,41 +276,49 @@ type jsonlRecord struct {
 
 // Parse 解析 JSONL 文件。
 func (p *JSONLParser) Parse(path, tenantID string) ([]*models.HistoryMessage, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("filewatcher: open %s: %w", path, err)
-	}
-	defer func() { _ = f.Close() }()
+	res, err := p.parseFrom(path, tenantID, Cursor{}, false)
+	return res.Messages, err
+}
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+// ParseFrom 从 Cursor 继续解析 JSONL 文件。
+func (p *JSONLParser) ParseFrom(path, tenantID string, from Cursor) (ParseResult, error) {
+	return p.parseFrom(path, tenantID, from, true)
+}
 
+func (p *JSONLParser) parseFrom(path, tenantID string, from Cursor, allowIncomplete bool) (ParseResult, error) {
 	sessionFallback := deriveSessionID(path)
 	var out []*models.HistoryMessage
-	lineNo := 0
-	for scanner.Scan() {
-		lineNo++
-		line := strings.TrimSpace(scanner.Text())
+	cursor, stats, err := scanFileLines(path, from, allowIncomplete, func(lineNo int64, raw []byte, _ bool) error {
+		line := strings.TrimSpace(string(raw))
 		if line == "" || strings.HasPrefix(line, "//") {
-			continue
+			return nil
 		}
 		var rec jsonlRecord
 		if err := json.Unmarshal([]byte(line), &rec); err != nil {
-			return nil, fmt.Errorf("filewatcher: %s line %d: %w", path, lineNo, err)
+			return fmt.Errorf("filewatcher: %s line %d: %w", path, lineNo, err)
 		}
-		msg := recordMessage(path, tenantID, rec, strconv.Itoa(lineNo)+firstNonEmpty(rec.Content, rec.Text), sessionFallback)
+		msg := recordMessage(path, tenantID, rec, strconv.FormatInt(lineNo, 10)+firstNonEmpty(rec.Content, rec.Text), sessionFallback)
 		if msg == nil {
-			continue
+			return nil
 		}
 		if err := msg.Validate(); err != nil {
-			return nil, fmt.Errorf("filewatcher: %s line %d: %w", path, lineNo, err)
+			return fmt.Errorf("filewatcher: %s line %d: %w", path, lineNo, err)
 		}
 		out = append(out, msg)
+		return nil
+	})
+	if err != nil {
+		return ParseResult{}, err
 	}
-	if err := scanner.Err(); err != nil && err != io.EOF {
-		return nil, fmt.Errorf("filewatcher: scan %s: %w", path, err)
-	}
-	return out, nil
+	return ParseResult{
+		Messages:  out,
+		Next:      cursor,
+		BytesRead: stats.BytesRead,
+		FileSize:  stats.FileSize,
+		ModUnix:   stats.ModUnix,
+		ModNano:   stats.ModNano,
+		Streaming: true,
+	}, nil
 }
 
 // JSONParser 解析通用 JSON：消息数组、单条消息，或 {"messages": [...]} 包装。

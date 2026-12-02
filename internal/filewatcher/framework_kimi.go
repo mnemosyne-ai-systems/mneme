@@ -1,10 +1,7 @@
 package filewatcher
 
 import (
-	"bufio"
 	"encoding/json"
-	"fmt"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -42,47 +39,51 @@ type kimiPart struct {
 }
 
 func (a *kimiAdapter) Parse(path, tenantID string) ([]*models.HistoryMessage, error) {
-	if isKimiSubagentPath(path) {
-		return nil, nil
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("filewatcher: open %s: %w", path, err)
-	}
-	defer func() { _ = f.Close() }()
+	res, err := a.parseFrom(path, tenantID, Cursor{}, false)
+	return res.Messages, err
+}
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+func (a *kimiAdapter) ParseFrom(path, tenantID string, from Cursor) (ParseResult, error) {
+	return a.parseFrom(path, tenantID, from, true)
+}
+
+func (a *kimiAdapter) parseFrom(path, tenantID string, from Cursor, allowIncomplete bool) (ParseResult, error) {
+	if isKimiSubagentPath(path) {
+		return parseNonStreaming(path, func() ([]*models.HistoryMessage, error) {
+			return nil, nil
+		})
+	}
 
 	sessionID := kimiSessionID(path)
 	createdAt := parseTimeOrFileMtime("", path)
 	var out []*models.HistoryMessage
-	lineNo := 0
-	for scanner.Scan() {
-		lineNo++
-		line := strings.TrimSpace(scanner.Text())
+	cursor, stats, err := scanFileLines(path, from, allowIncomplete, func(lineNo int64, raw []byte, terminated bool) error {
+		line := strings.TrimSpace(string(raw))
 		if line == "" {
-			continue
+			return nil
 		}
 		var rec kimiRecord
 		if err := json.Unmarshal([]byte(line), &rec); err != nil {
-			// 会话文件可能正在追加，跳过不完整的行。
-			continue
+			// 会话文件可能正在追加：增量模式下不消费未完成的末尾行。
+			if allowIncomplete && !terminated {
+				return errIncompleteLine
+			}
+			return nil
 		}
 		if rec.Role == "" || strings.HasPrefix(rec.Role, "_") {
-			continue
+			return nil
 		}
 		role := normalizeRole(rec.Role)
 		if role == "" {
-			continue
+			return nil
 		}
 		text := kimiContentText(rec.Content)
 		if text == "" {
-			continue
+			return nil
 		}
 
 		msg := &models.HistoryMessage{
-			MessageID: deriveID(path, strconv.Itoa(lineNo)+role+text),
+			MessageID: deriveID(path, strconv.FormatInt(lineNo, 10)+role+text),
 			TenantID:  tenantID,
 			SessionID: sessionID,
 			Role:      role,
@@ -90,12 +91,24 @@ func (a *kimiAdapter) Parse(path, tenantID string) ([]*models.HistoryMessage, er
 			CreatedAt: createdAt,
 		}
 		setFrameworkMetadata(msg, frameworkKimiCLI, nil)
+		if err := validateFrameworkLine(path, lineNo, msg); err != nil {
+			return err
+		}
 		out = append(out, msg)
+		return nil
+	})
+	if err != nil {
+		return ParseResult{}, err
 	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("filewatcher: scan %s: %w", path, err)
-	}
-	return validateFrameworkMessages(path, out)
+	return ParseResult{
+		Messages:  out,
+		Next:      cursor,
+		BytesRead: stats.BytesRead,
+		FileSize:  stats.FileSize,
+		ModUnix:   stats.ModUnix,
+		ModNano:   stats.ModNano,
+		Streaming: true,
+	}, nil
 }
 
 // kimiContentText 提取 Message.content（字符串或内容块数组），跳过思维链。
@@ -140,3 +153,5 @@ func isKimiSubagentPath(path string) bool {
 	}
 	return false
 }
+
+var _ IncrementalParser = (*kimiAdapter)(nil)

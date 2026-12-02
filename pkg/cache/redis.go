@@ -100,6 +100,18 @@ func SessionVersionKey(tenant, sessionID string) string {
 	return fmt.Sprintf("%s:sessver:%s:%s", KeyPrefix, tenant, sessionID)
 }
 
+// RecentHistoryKey 返回会话最近消息热缓存 List Key（新消息在头部）：
+// mnemosyne:mneme:history:recent:{tenant}:{session_id}
+func RecentHistoryKey(tenant, sessionID string) string {
+	return fmt.Sprintf("%s:history:recent:%s:%s", KeyPrefix, tenant, sessionID)
+}
+
+// RecentHistoryIDsKey 返回会话最近消息去重 ZSET Key：
+// mnemosyne:mneme:history:recent:ids:{tenant}:{session_id}
+func RecentHistoryIDsKey(tenant, sessionID string) string {
+	return fmt.Sprintf("%s:history:recent:ids:%s:%s", KeyPrefix, tenant, sessionID)
+}
+
 // DeletedField 是软删除标记字段（写入 Hash，读取时跳过）。
 const DeletedField = "_deleted"
 

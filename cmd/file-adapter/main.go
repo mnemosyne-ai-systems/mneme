@@ -62,6 +62,7 @@ func main() {
 		StateFile:   cfg.FileWatcher.StateFile,
 		TenantID:    cfg.FileWatcher.TenantID,
 		ScanOnStart: *scan,
+		Incremental: &cfg.FileWatcher.Incremental,
 	}, sink)
 	if err != nil {
 		logger.L().WithError(err).Fatal("failed to create file watcher")
